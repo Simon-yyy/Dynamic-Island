@@ -4965,10 +4965,17 @@ namespace DynamicIsland
         [DllImport("user32.dll")]
         private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
+        private static void SendMediaKeyFallback(byte vk)
+        {
+            const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+            const uint KEYEVENTF_KEYUP = 0x0002;
+            keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+            keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
         private static void SendMediaKey(byte vk)
         {
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, 2, UIntPtr.Zero);
+            MediaSession.TryControl(vk, delegate { SendMediaKeyFallback(vk); });
         }
 
         private static void Run(string file, string args)

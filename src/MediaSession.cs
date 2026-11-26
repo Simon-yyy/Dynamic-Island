@@ -446,6 +446,57 @@ namespace DynamicIsland
             _timeline.Reset();
         }
 
+        /// <summary>
+        /// 优先通过当前活跃的 Windows GSMTC 会话原生控制切歌/播放暂停，
+        /// 避免纯模拟按键被后台策略、浏览器抢键或全屏窗拦截；失败时自动执行 fallback 兜底。
+        /// </summary>
+        public static void TryControl(byte vk, Action fallback)
+        {
+            GlobalSystemMediaTransportControlsSession session = null;
+            lock (_hookLock)
+            {
+                session = _hookedSession;
+            }
+            if (session == null && _mgr != null)
+            {
+                try { session = _mgr.GetCurrentSession(); } catch { session = null; }
+            }
+            if (session == null)
+            {
+                if (fallback != null) fallback();
+                return;
+            }
+
+            Task.Run(async () =>
+            {
+                bool ok = false;
+                try
+                {
+                    if (vk == 0xB1) ok = await session.TrySkipPreviousAsync();
+                    else if (vk == 0xB0) ok = await session.TrySkipNextAsync();
+                    else if (vk == 0xB3) ok = await session.TryTogglePlayPauseAsync();
+                }
+                catch { ok = false; }
+
+                if (!ok)
+                {
+                    if (fallback != null)
+                    {
+                        try { fallback(); } catch { }
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        await Task.Delay(150);
+                        await RefreshSessionAsync(session, 0);
+                    }
+                    catch { }
+                }
+            });
+        }
+
         /// <summary>当前播放到第几秒（播放器给了就用给的，没给就用本地计时）</summary>
         /// <summary>播放器是否真的通过系统上报了播放进度（false 说明只能靠本地计时/截图读时间码）</summary>
         public static bool HasReportedPosition { get { return _timeline.HasUsableReport; } }
