@@ -117,7 +117,15 @@ if ($files.Count -lt 1) { throw 'src 数量异常' }
 
 $icoArg = @()
 if (Test-Path -LiteralPath $ico) { $icoArg = @(("/win32icon:" + $ico)) }
-& $csc /nologo /optimize+ /target:winexe /platform:anycpu ("/out:" + $out) $refs $icoArg $files | ForEach-Object { Write-Host $_ }
+$resArgs = @()
+$petPresetsDir = Join-Path $root 'data\pet\presets'
+foreach ($petId in @('cat', 'shiba', 'penguin', 'dino')) {
+  $petImg = Join-Path $petPresetsDir ($petId + '.png')
+  if (Test-Path -LiteralPath $petImg) {
+    $resArgs += ('/resource:' + $petImg + ',DynamicIsland.pet.' + $petId + '.png')
+  }
+}
+& $csc /nologo /optimize+ /target:winexe /platform:anycpu ("/out:" + $out) $refs $icoArg $resArgs $files | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw ("编译失败，退出码 " + $LASTEXITCODE) }
 Write-Host ('编译成功：' + $out)
 $stampFile = Join-Path $root 'BUILD-STAMP.txt'

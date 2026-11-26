@@ -62,6 +62,10 @@ namespace DynamicIsland
         private string _mpLyricText = "";
         private DispatcherTimer _passTimer;
         private TextBlock _expTitle, _expArtist;
+        private Grid _expArtistClip;
+        private TranslateTransform _expArtistTx;
+        private double _expArtistOff;
+        private int _expArtistPhase, _expArtistHold;
         private TextBlock _playGlyph, _playLabel;
         private TextBlock _expLyric;
         private Rectangle[] _mpBars;
@@ -1017,10 +1021,22 @@ namespace DynamicIsland
             headTop.Children.Add(_expTitle);
 
             _expArtist = GlassStyle.Label("", 11, Color.FromArgb(210, 0xC8, 0xD8, 0xF0));
-            _expArtist.Margin = new Thickness(8, 0, 0, 0);
+            _expArtist.TextTrimming = TextTrimming.None;
+            _expArtist.HorizontalAlignment = HorizontalAlignment.Right;
+            _expArtistTx = new TranslateTransform(0, 0);
+            _expArtist.RenderTransform = _expArtistTx;
             SoftShadow(_expArtist, 0.3);
-            Grid.SetColumn(_expArtist, 1);
-            headTop.Children.Add(_expArtist);
+
+            _expArtistClip = new Grid
+            {
+                ClipToBounds = true,
+                Margin = new Thickness(8, 0, 0, 0),
+                MaxWidth = Math.Max(140, (w - 24) * 0.48),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _expArtistClip.Children.Add(_expArtist);
+            Grid.SetColumn(_expArtistClip, 1);
+            headTop.Children.Add(_expArtistClip);
 
             Grid.SetRow(headTop, 0);
             head.Children.Add(headTop);
@@ -1178,16 +1194,9 @@ namespace DynamicIsland
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            string path = Pet.PresetPath(Pet.Ids[index]);
-            if (path != null && File.Exists(path))
+            var bmp = Pet.LoadPresetBitmap(Pet.Ids[index], 240);
+            if (bmp != null)
             {
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.DecodePixelHeight = 240;
-                bmp.UriSource = new Uri(path);
-                bmp.EndInit();
-                bmp.Freeze();
                 img.Source = bmp;
             }
             else
@@ -1782,16 +1791,21 @@ namespace DynamicIsland
         /// </summary>
         private void ScrollLine(TextBlock tb, TranslateTransform tx, Grid clip, ref double off, ref int phase, ref int hold)
         {
+            ScrollLine(tb, tx, clip, ref off, ref phase, ref hold, HorizontalAlignment.Center);
+        }
+
+        private void ScrollLine(TextBlock tb, TranslateTransform tx, Grid clip, ref double off, ref int phase, ref int hold, HorizontalAlignment restAlign)
+        {
             if (tb == null || tx == null || clip == null) return;
             double full = clip.ActualWidth;
-            double boxW = full - 10;                 // 两侧各留 5px，别贴着边不算“放得下”
+            double boxW = restAlign == HorizontalAlignment.Right ? full : (full - 10); // 居中胶囊留两侧呼吸感，右对齐紧贴时看实际可视宽度
             if (boxW <= 1) return;
             double w = TextWidthFor(tb, tb.Text);
 
             if (w <= boxW)
             {
-                // 放得下：居中静止，且关掉边缘淡出，整行清清楚楚
-                if (tb.HorizontalAlignment != HorizontalAlignment.Center) tb.HorizontalAlignment = HorizontalAlignment.Center;
+                // 放得下：按指定对齐静止，且关掉边缘淡出，整行清清楚楚
+                if (tb.HorizontalAlignment != restAlign) tb.HorizontalAlignment = restAlign;
                 if (clip.OpacityMask != null) clip.OpacityMask = null;
                 off = 0; phase = 0; hold = 0;
                 if (tx.X != 0) tx.X = 0;
@@ -3454,6 +3468,19 @@ namespace DynamicIsland
             }
         }
 
+        /// <summary>重复启动时由单实例机制外部唤醒显示。</summary>
+        public void EnsureVisibleFromExternal()
+        {
+            if (_hiddenByTray || !IsVisible)
+            {
+                Show();
+                _hiddenByTray = false;
+                TickClock();
+            }
+            Topmost = true;
+            if (_hwnd != IntPtr.Zero) Native.EnsureTopmost(_hwnd, true);
+        }
+
         protected override void OnClosed(EventArgs e)
         {
             try
@@ -3866,6 +3893,7 @@ namespace DynamicIsland
 
             _btCardOn = true;
             _btCardDevice = d;
+            if (_hwnd != IntPtr.Zero) Native.EnsureTopmost(_hwnd, true);
             if (_btIcon != null)
             {
                 if (d.IsKeyboard) _btIcon.Text = "\uE765";
@@ -3957,6 +3985,7 @@ namespace DynamicIsland
             _expanded = true;
             ExpandedNow = true;
             _pendingShrink = false;
+            if (_hwnd != IntPtr.Zero) Native.EnsureTopmost(_hwnd, true);
 
             // 展开时把蓝牙卡片直接收掉，否则会被展开面板盖住、窗口尺寸也会打架
             _btHideTimer.Stop();
@@ -4535,7 +4564,21 @@ namespace DynamicIsland
             string artist = MediaSession.Artist;
             if (title.Length == 0) title = "媒体控制";
             if (title != _expTitle.Text) _expTitle.Text = title;
-            if (_expArtist != null && artist != _expArtist.Text) _expArtist.Text = artist;
+            if (_expArtist != null)
+            {
+                if (artist != _expArtist.Text)
+                {
+                    _expArtist.Text = artist;
+                    if (_expArtistClip != null) _expArtistClip.ToolTip = string.IsNullOrEmpty(artist) ? null : artist;
+                    _expArtistOff = 0; _expArtistPhase = 0; _expArtistHold = 0;
+                    if (_expArtistTx != null) _expArtistTx.X = 0;
+                }
+                if (_expanded && _expArtistClip != null && _expArtistClip.ActualWidth > 1)
+                {
+                    ScrollLine(_expArtist, _expArtistTx, _expArtistClip,
+                        ref _expArtistOff, ref _expArtistPhase, ref _expArtistHold, HorizontalAlignment.Right);
+                }
+            }
             if (_expLyric != null)
             {
                 string line = MediaSession.CurrentLine();
@@ -4551,6 +4594,8 @@ namespace DynamicIsland
             string longDate = now.ToString("dddd，M月d日", _zh);
 
             EnforceCenter();
+            if (!_hiddenByTray && IsVisible && _hwnd != IntPtr.Zero)
+                Native.EnsureTopmost(_hwnd, false);
             SyncExpandedSong();
             if (_tClock != null) _tClock.Text = time;
             if (_tDate != null) _tDate.Text = shortDate;
@@ -4815,6 +4860,7 @@ namespace DynamicIsland
 
             if (_bubSender != null) _bubSender.Text = m.Sender.Length > 0 ? m.Sender : "微信";
             if (_bubBody != null) _bubBody.Text = m.Body;
+            if (_hwnd != IntPtr.Zero) Native.EnsureTopmost(_hwnd, true);
 
             if (!_bubbleOn)
             {

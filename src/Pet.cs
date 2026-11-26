@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -16,7 +18,7 @@ namespace DynamicIsland
     /// </summary>
     internal static class Pet
     {
-        // 四个内置预设，图放在 data\pet\presets\<id>.png
+        // 四个内置预设，优先读取 data\pet\presets\<id>.png，缺失时回退至 EXE 内嵌资源
         public static readonly string[] Ids = { "cat", "shiba", "penguin", "dino" };
         public static readonly string[] Names = { "橘猫", "柴犬", "企鹅", "小恐龙" };
 
@@ -52,7 +54,6 @@ namespace DynamicIsland
                 {
                     string dir = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "pet");
                     System.IO.Directory.CreateDirectory(dir);
-                    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(dir, "presets"));
                     return dir;
                 }
                 catch { return null; }
@@ -61,6 +62,7 @@ namespace DynamicIsland
 
         public static string PresetPath(string id)
         {
+            if (string.IsNullOrEmpty(id)) return null;
             string dir = DataDir;
             if (dir == null) return null;
             if (id == "custom") return System.IO.Path.Combine(dir, "custom.png");
@@ -128,14 +130,12 @@ namespace DynamicIsland
         // ------------------------------------------------------------------
         public static void Show(string id)
         {
-            string path = PresetPath(id);
-            if (path == null || !System.IO.File.Exists(path)) return;
+            var bmp = LoadPresetBitmap(id, 0);
+            if (bmp == null) return;
             _id = id;
             _on = true;
             Save();
 
-            var bmp = Load(path);
-            if (bmp == null) return;
             _bmp = bmp;
             EnsureWindow(bmp);
             _img.Source = bmp;
@@ -158,19 +158,51 @@ namespace DynamicIsland
             else Show(Ids[0]);
         }
 
-        private static BitmapImage Load(string path)
+        /// <summary>加载预设或自定义宠物图片（优先读取磁盘文件，缺失时回退至 EXE 内嵌资源）。</summary>
+        public static BitmapImage LoadPresetBitmap(string id, int decodePixelHeight)
         {
+            string path = PresetPath(id);
+            if (path != null && File.Exists(path))
+            {
+                try
+                {
+                    using (var fs = File.OpenRead(path))
+                    {
+                        return DecodeBitmapFromStream(fs, decodePixelHeight);
+                    }
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrEmpty(id) || id == "custom") return null;
             try
             {
+                string resName = "DynamicIsland.pet." + id + ".png";
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(resName))
+                {
+                    if (s != null) return DecodeBitmapFromStream(s, decodePixelHeight);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static BitmapImage DecodeBitmapFromStream(Stream stream, int decodePixelHeight)
+        {
+            if (stream == null) return null;
+            using (var ms = new MemoryStream())
+            {
+                stream.CopyTo(ms);
+                ms.Position = 0;
                 var bmp = new BitmapImage();
                 bmp.BeginInit();
                 bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.UriSource = new Uri(path);
+                if (decodePixelHeight > 0) bmp.DecodePixelHeight = decodePixelHeight;
+                bmp.StreamSource = ms;
                 bmp.EndInit();
                 bmp.Freeze();
                 return bmp;
             }
-            catch { return null; }
         }
 
         private static void EnsureWindow(BitmapImage bmp)

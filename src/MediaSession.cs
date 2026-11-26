@@ -60,6 +60,9 @@ namespace DynamicIsland
         private static int _refreshGen;
         private static readonly List<LrcLine> _lines = new List<LrcLine>();
         private static string _loadedFor = "";
+        private static volatile string _rawGsmtcTitle = "";
+        private static volatile string _rawGsmtcArtist = "";
+        private static readonly object _artistLock = new object();
         /// <summary>歌词比音频提前多少秒亮起（ISLAND_LEAD 可调，默认 0.35 秒，符合人耳人声视觉节奏）。</summary>
         private static readonly double Lead = LeadFromEnv();
         private static double LeadFromEnv()
@@ -391,15 +394,22 @@ namespace DynamicIsland
                 var props = await s.TryGetMediaPropertiesAsync();
                 if (gen != _refreshGen && gen != 0) return;
                 string t = (props == null || props.Title == null) ? "" : props.Title.Trim();
-                string a = (props == null || props.Artist == null) ? "" : props.Artist.Trim();
+                string rawA = (props == null || props.Artist == null) ? "" : props.Artist.Trim();
+                string rawAlbumA = (props == null || props.AlbumArtist == null) ? "" : props.AlbumArtist.Trim();
 
-                bool titleChanged = t != Title;
-                bool artistChanged = a != Artist;
+                bool titleChanged = t != _rawGsmtcTitle;
+                bool artistChanged = rawA != _rawGsmtcArtist;
                 if (titleChanged || artistChanged)
                 {
-                    bool songChanged = titleChanged && t.Length > 0;
-                    Title = t;
-                    Artist = a;
+                    bool songChanged = (titleChanged && t.Length > 0) || (artistChanged && t.Length > 0 && t != Title);
+                    _rawGsmtcTitle = t;
+                    _rawGsmtcArtist = rawA;
+                    string resolvedArtist = ResolveLocalArtist(rawA, rawAlbumA);
+                    lock (_artistLock)
+                    {
+                        Title = t;
+                        Artist = resolvedArtist;
+                    }
                     if (songChanged)
                     {
                         _timeline.Reset();
@@ -409,7 +419,8 @@ namespace DynamicIsland
                         Lyric = "";
                     }
                     RefreshArt(props);
-                    RefreshLyric(t, a);
+                    TryEnrichArtistFromWindowAsync(t, resolvedArtist);
+                    RefreshLyric(t, resolvedArtist);
                 }
             }
             catch { }
@@ -418,8 +429,13 @@ namespace DynamicIsland
         private static void Idle()
         {
             Playing = false;
-            Title = "";
-            Artist = "";
+            lock (_artistLock)
+            {
+                Title = "";
+                Artist = "";
+                _rawGsmtcTitle = "";
+                _rawGsmtcArtist = "";
+            }
             App = "";
             Lyric = "";
             HasArt = false;
@@ -810,35 +826,49 @@ namespace DynamicIsland
             if (songs == null) return null;
 
             string id = null;
+            List<string> bestArtists = null;
+            int bestPriority = 0; // 3=歌名且主唱匹配，2=仅歌名匹配，1=首条兜底
             int idx = 0;
             foreach (object so in songs)
             {
                 var song = so as Dictionary<string, object>;
-                if (song == null) { idx++; continue; }
+                if (song == null || !song.ContainsKey("id")) { idx++; continue; }
                 string nm = song.ContainsKey("name") ? Convert.ToString(song["name"]) : "";
-                if (idx == 0 && song.ContainsKey("id")) id = Convert.ToString(song["id"]);
-                if (nm != null && nm.Trim() == title.Trim() && song.ContainsKey("id"))
+                string sid = Convert.ToString(song["id"]);
+                List<string> sArtists = ExtractNeteaseArtists(song);
+                bool titleExact = !string.IsNullOrEmpty(nm) &&
+                    (nm.Trim() == title.Trim() || NormalizeForMatch(nm) == NormalizeForMatch(title));
+                bool artistMatch = ArtistListMatchesBase(sArtists, artist);
+
+                int prio = 0;
+                if (titleExact && artistMatch) prio = 3;
+                else if (titleExact) prio = 2;
+                else if (idx == 0) prio = 1;
+
+                if (prio > bestPriority)
                 {
-                    id = Convert.ToString(song["id"]);
-                    break;
+                    bestPriority = prio;
+                    id = sid;
+                    bestArtists = sArtists;
+                    if (prio == 3) break;
                 }
                 idx++;
             }
+            if (bestPriority == 3 && bestArtists != null && bestArtists.Count > 1)
+                TryUpgradeArtist(title, bestArtists);
             if (id == null) return null;
 
             // 搜到的第一首不一定有歌词（翻唱 / BGM / 纯音乐常常没有），多试几首再放弃
             var candidates = new List<string>();
             candidates.Add(id);
-            idx = 0;
             foreach (object so in songs)
             {
                 var song2 = so as Dictionary<string, object>;
-                if (song2 != null && idx > 0 && song2.ContainsKey("id"))
+                if (song2 != null && song2.ContainsKey("id"))
                 {
                     string cid = Convert.ToString(song2["id"]);
                     if (!candidates.Contains(cid)) candidates.Add(cid);
                 }
-                idx++;
                 if (candidates.Count >= 4) break;
             }
 
@@ -848,6 +878,231 @@ namespace DynamicIsland
                 if (got != null && got.Count > 0) return got;
             }
             return null;
+        }
+
+        private static readonly char[] ArtistSplitChars = new char[] { '/', '、', ';', '；', ',', '，' };
+
+        private static readonly string[] PlayerProcNames = new string[]
+        {
+            "SodaMusic", "cloudmusic", "CloudMusic", "QQMusic", "KuGou", "kugou",
+            "KwMusic", "kwmusic", "Spotify", "AppleMusic"
+        };
+
+        private static readonly string[] PlayerTitleSuffixes = new string[]
+        {
+            " - 网易云音乐", " - QQ音乐", " - 汽水音乐", " - 酷狗音乐", " - 酷我音乐",
+            " - Spotify", " - Apple Music"
+        };
+
+        internal static bool IsGenericArtist(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return true;
+            string low = s.Trim().ToLowerInvariant();
+            return low == "various artists" || low == "va" || low == "群星" ||
+                   low == "华语群星" || low == "欧美群星" || low == "日韩群星" ||
+                   low == "未知歌手" || low == "unknown artist";
+        }
+
+        internal static List<string> SplitArtistNames(string raw)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return result;
+            string[] parts = raw.Split(ArtistSplitChars, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string item = parts[i].Trim();
+                if (item.Length == 0) continue;
+                bool dup = false;
+                for (int j = 0; j < result.Count; j++)
+                {
+                    if (string.Equals(result[j], item, StringComparison.OrdinalIgnoreCase))
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) result.Add(item);
+            }
+            return result;
+        }
+
+        internal static string NormalizeArtists(string raw)
+        {
+            List<string> list = SplitArtistNames(raw);
+            if (list.Count == 0) return "";
+            return string.Join(" / ", list.ToArray());
+        }
+
+        internal static bool ArtistListMatchesBase(List<string> candidates, string baseArtist)
+        {
+            if (string.IsNullOrEmpty(baseArtist)) return true;
+            if (candidates == null || candidates.Count == 0) return false;
+            List<string> baseList = SplitArtistNames(baseArtist);
+            if (baseList.Count == 0) return true;
+            for (int i = 0; i < baseList.Count; i++)
+            {
+                string b = baseList[i];
+                string bn = NormalizeForMatch(b);
+                for (int j = 0; j < candidates.Count; j++)
+                {
+                    string c = candidates[j];
+                    if (string.Equals(c, b, StringComparison.OrdinalIgnoreCase)) return true;
+                    string cn = NormalizeForMatch(c);
+                    if (bn.Length > 0 && cn.Length > 0 &&
+                        (cn == bn || cn.Contains(bn) || bn.Contains(cn)))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        internal static string ResolveLocalArtist(string rawArtist, string rawAlbumArtist)
+        {
+            string a = NormalizeArtists(rawArtist);
+            string alb = NormalizeArtists(rawAlbumArtist);
+            if (a.Length == 0)
+            {
+                if (alb.Length > 0 && !IsGenericArtist(alb)) return alb;
+                return "";
+            }
+            if (alb.Length > 0 && !IsGenericArtist(alb))
+            {
+                List<string> aList = SplitArtistNames(a);
+                List<string> albList = SplitArtistNames(alb);
+                if (albList.Count > aList.Count && ArtistListMatchesBase(albList, a))
+                    return alb;
+            }
+            return a;
+        }
+
+        internal static bool TryUpgradeArtist(string forTitle, List<string> newArtists)
+        {
+            if (string.IsNullOrEmpty(forTitle) || newArtists == null || newArtists.Count <= 1)
+                return false;
+            var cleaned = new List<string>();
+            for (int i = 0; i < newArtists.Count; i++)
+            {
+                string s = (newArtists[i] ?? "").Trim();
+                if (s.Length == 0 || IsGenericArtist(s)) continue;
+                bool dup = false;
+                for (int j = 0; j < cleaned.Count; j++)
+                {
+                    if (string.Equals(cleaned[j], s, StringComparison.OrdinalIgnoreCase))
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) cleaned.Add(s);
+            }
+            if (cleaned.Count <= 1) return false;
+            string joined = string.Join(" / ", cleaned.ToArray());
+            if (IsGenericArtist(joined)) return false;
+
+            lock (_artistLock)
+            {
+                if (Title != forTitle) return false;
+                string cur = Artist ?? "";
+                List<string> curList = SplitArtistNames(cur);
+                if (cleaned.Count <= curList.Count) return false;
+                if (curList.Count > 0 && !ArtistListMatchesBase(cleaned, cur)) return false;
+                Artist = joined;
+                return true;
+            }
+        }
+
+        internal static string ExtractArtistsFromWindowTitle(string windowTitle, string songTitle)
+        {
+            if (string.IsNullOrEmpty(windowTitle) || string.IsNullOrEmpty(songTitle)) return "";
+            string clean = windowTitle.Trim();
+            for (int i = 0; i < PlayerTitleSuffixes.Length; i++)
+            {
+                string sfx = PlayerTitleSuffixes[i];
+                if (clean.EndsWith(sfx, StringComparison.OrdinalIgnoreCase))
+                {
+                    clean = clean.Substring(0, clean.Length - sfx.Length).Trim();
+                    break;
+                }
+            }
+            int sep = clean.IndexOf(" - ");
+            if (sep <= 0) return "";
+            string left = clean.Substring(0, sep).Trim();
+            string right = clean.Substring(sep + 3).Trim();
+            if (left.Length == 0 || right.Length == 0) return "";
+            string ln = NormalizeForMatch(left);
+            string tn = NormalizeForMatch(songTitle);
+            if (left != songTitle.Trim() && (ln.Length == 0 || ln != tn)) return "";
+            return NormalizeArtists(right);
+        }
+
+        private static void TryEnrichArtistFromWindowAsync(string forTitle, string baseArtist)
+        {
+            if (string.IsNullOrEmpty(forTitle)) return;
+            Task.Run(delegate
+            {
+                try
+                {
+                    for (int p = 0; p < PlayerProcNames.Length; p++)
+                    {
+                        Process[] procs = null;
+                        try { procs = Process.GetProcessesByName(PlayerProcNames[p]); } catch { procs = null; }
+                        if (procs == null) continue;
+                        for (int i = 0; i < procs.Length; i++)
+                        {
+                            Process proc = procs[i];
+                            try
+                            {
+                                string wt = proc.MainWindowTitle;
+                                string extracted = ExtractArtistsFromWindowTitle(wt, forTitle);
+                                if (!string.IsNullOrEmpty(extracted))
+                                {
+                                    List<string> list = SplitArtistNames(extracted);
+                                    if (TryUpgradeArtist(forTitle, list)) return;
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                try { proc.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        internal static List<string> ExtractNeteaseArtists(Dictionary<string, object> song)
+        {
+            var list = new List<string>();
+            if (song == null) return list;
+            object arrObj = null;
+            if (!song.TryGetValue("artists", out arrObj))
+                song.TryGetValue("ar", out arrObj);
+            var arr = arrObj as System.Collections.IEnumerable;
+            if (arr == null) return list;
+            foreach (object ao in arr)
+            {
+                var aDict = ao as Dictionary<string, object>;
+                if (aDict == null || !aDict.ContainsKey("name")) continue;
+                string nm = Convert.ToString(aDict["name"]);
+                if (string.IsNullOrEmpty(nm)) continue;
+                List<string> split = SplitArtistNames(nm);
+                for (int i = 0; i < split.Count; i++)
+                {
+                    bool dup = false;
+                    for (int j = 0; j < list.Count; j++)
+                    {
+                        if (string.Equals(list[j], split[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) list.Add(split[i]);
+                }
+            }
+            return list;
         }
 
         private static async Task<List<LrcLine>> FetchLrcById(string id, string title)

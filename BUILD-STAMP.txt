@@ -1,5 +1,5 @@
 ﻿version=2026.11.17.batt-multi13
-stamp=2026-11-19T15:19:22+08:00
+stamp=2026-11-26T16:33:59+08:00
 feature=pnp-cfgmgr32+winsock-rfcomm-ch1+multi-device+freebuds-pro5
 main=E:\Tools\灵动岛\灵动岛.exe
-note=托盘提示应为：灵动岛 2026.11.17.batt-multi13 (2026-11-19T15:19:22+08:00)
+note=托盘提示应为：灵动岛 2026.11.17.batt-multi13 (2026-11-26T16:33:59+08:00)

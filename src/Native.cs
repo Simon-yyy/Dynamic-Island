@@ -86,6 +86,14 @@ namespace DynamicIsland
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(
+            IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
@@ -118,6 +126,13 @@ namespace DynamicIsland
             }
         }
 
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+        private const uint GW_HWNDPREV = 3;
+
         public static void MakeToolWindow(IntPtr hwnd)
         {
             try
@@ -127,6 +142,50 @@ namespace DynamicIsland
                 const int WS_EX_NOACTIVATE = 0x08000000;
                 int style = GetWindowLong32(hwnd, GWL_EXSTYLE);
                 SetWindowLong32(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 维持窗口在全屏/无边框应用之上的 Z-Order 最顶层。
+        /// 非强制模式下仅当上方存在其他进程的可见有效窗口时才调用 SetWindowPos 重拉置顶，不抢焦点。
+        /// </summary>
+        public static void EnsureTopmost(IntPtr hwnd, bool force)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                bool needRaise = force;
+                if (!needRaise)
+                {
+                    IntPtr prev = GetWindow(hwnd, GW_HWNDPREV);
+                    int guard = 0;
+                    while (prev != IntPtr.Zero && guard++ < 64)
+                    {
+                        if (IsWindowVisible(prev))
+                        {
+                            uint pid;
+                            GetWindowThreadProcessId(prev, out pid);
+                            if (pid != _selfPid)
+                            {
+                                RECT r;
+                                if (GetWindowRect(prev, out r) && (r.Right - r.Left) > 0 && (r.Bottom - r.Top) > 0)
+                                {
+                                    needRaise = true;
+                                    break;
+                                }
+                            }
+                        }
+                        prev = GetWindow(prev, GW_HWNDPREV);
+                    }
+                }
+                if (needRaise)
+                {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
             catch { }
         }

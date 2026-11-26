@@ -1,7 +1,7 @@
 # 项目工程上下文 (Operational Context)
 
 ## 一、 技术栈与运行环境
-- **基础运行环境**: 运行于 64 位 Windows 10 / 11 系统；完全依赖系统自带的 `.NET Framework 4.0.30319`，由 `csc.exe` 实现免安装 Visual Studio 或 .NET SDK 的零依赖单执行文件编译。
+- **基础运行环境**: 运行于 64 位 Windows 10 / 11 系统；完全依赖系统自带的 `.NET Framework 4.0.30319`，由 `csc.exe` 实现免安装 Visual Studio 或 .NET SDK 的零依赖单执行文件编译。编译产物 `灵动岛.exe` 通过 `/resource:` 内嵌 4 张宠物预设 PNG，实现脱离工程目录的 100% 单文件便携运行。
 - **语言与语法基线**: 严格锁定 **C# 5.0** 语法（严禁使用 C# 6+ 语法，如 `$` 字符串插值、`?.` 空条件操作符、`=>` 表达式主体、属性初始值设定等），确保系统自带低版本 `csc.exe` 100% 成功编译。
 - **核心框架与子系统**:
   - **视觉与 UI 架构**: WPF（`PresentationFramework`, `PresentationCore`, `WindowsBase`, `System.Xaml`），纯代码无 XAML 运行时构建视觉树。
@@ -21,6 +21,11 @@
 - **事件拦截与点击冒泡规则**:
   - 主舞台 `_stage.MouseLeftButtonDown` 会调用 `_stage.CaptureMouse()` 支持拖拽；
   - 面板内所有响应点击的子控件（`_bcRead` 读取、`_bcMore` 更多、设备槽位 `stack`、微信卡片 `card`）**必须在 `MouseLeftButtonDown` 中设置 `e.Handled = true`** 拦截冒泡，防止松开鼠标时的 `MouseLeftButtonUp` 被父容器吞掉导致点击失效。
+- **全屏 Z-Order 持续置顶保活**:
+  - `Native.EnsureTopmost` 沿 `GW_HWNDPREV` 向上检查 Z-Order（跳过不可见、0×0 幽灵窗与同进程桌面宠物），仅当上方存在其他进程的可见有效窗口时调用 `SetWindowPos(hwnd, HWND_TOPMOST, ..., SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` 无感重拉置顶；
+  - 由 `TickClock` 每秒低开销巡检，并在外部单实例唤醒、展开面板、弹出蓝牙/微信卡片时强制置顶（Windows UIPI 管理员权限窗口及 DirectX 独占全屏属系统内核边界例外）。
+- **单实例互斥与跨进程唤醒**:
+  - `Program.Main` 在非 `--shot` 截图模式下持有 `Local\DynamicIsland_SingleInstance_Mutex` 并监听 `Local\DynamicIsland_WakeUp_Event`；重复双击 `灵动岛.exe` 时不产生多开实例，直接触发事件唤醒置顶已有窗口后退出。
 
 ### 2. 蓝牙多设备电量引擎与双源基线隔离
 - **三层梯级查询**:
@@ -34,6 +39,11 @@
 
 ### 3. GSMTC 媒体、在线歌词与 OCR 双通道兜底
 - **媒体会话流**: Windows GSMTC 会话监听 -> 封面主副色提取与双色氛围光 -> 在线 LRC 歌词匹配。
+- **多歌手三级精准补全与防回弹**:
+  - 依次通过 ① GSMTC `Artist` / `AlbumArtist` 本地融合规范化（统一分隔符为 `" / "`、保留 `&` 乐队名、忽略大小写去重并过滤 `Various Artists`/`群星` 等泛词）→ ② 常见播放器主窗口标题异步提取 → ③ 复用 `FetchLrc` 返回的网易云 `artists[]`/`ar[]` 数组（严格校验歌名匹配且包含当前主唱，严防同名翻唱误替换）补全完整合唱名单；
+  - 以 `_rawGsmtcTitle` / `_rawGsmtcArtist` 记录原始系统快照，隔离 450ms 轮询防止异步补全的多歌手被覆盖回弹。
+- **展开面板多歌手布局规则**:
+  - `_expArtistClip` 限制最大宽度为 `Math.Max(140, (w - 24) * 0.48)`，保持原 11px 字号与双栏样式不变；短歌手名右对齐静止展示，超长合唱名单通过 `ScrollLine(..., HorizontalAlignment.Right)` 开启左右边缘羽化横向跑马灯并附悬停 `ToolTip`，绝不挤压左侧歌名。
 - **时间轴与兜底同步**:
   - 正常播放态根据时间戳线性外推；暂停时落锚冻结时间轴；
   - 播放器未上报系统时间轴时，自动降级至桌面歌词 OCR（`LyricWatch.cs`）与播放器底部时间码 OCR（`ScreenClock.cs`）对齐歌词。
@@ -52,4 +62,5 @@
    - `TrayIcon.cs` 对 `NotifyIcon.Text` 严格截断至 `<= 63` 字符，防止触发 WinForms 64 字符异常导致启动崩溃；
    - `data/island_query.log` 超过 1MB 自动重命名为 `.old` 轮转切片。
 3. **生命周期闭环**:
-   - 窗口关闭（`OnClosed`）时必须显式停止全部 10 个 `DispatcherTimer` 并解绑 `CompositionTarget.Rendering` 帧回调。
+   - 窗口关闭（`OnClosed`）时必须显式停止全部 10 个 `DispatcherTimer` 并解绑 `CompositionTarget.Rendering` 帧回调；
+   - `Program.Main` 退出时于 `finally` 块显式注销并关闭 `RegisteredWaitHandle`、`EventWaitHandle`、`Mutex`；`TryEnrichArtistFromWindowAsync` 遍历播放器进程时逐一 `Dispose()` `Process` 对象。
